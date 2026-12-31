@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+<meta name="color-scheme" content="dark" />
+<link rel="icon" href="data:," />
+<title>扎啤烟花</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #030308; }
+  body { font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif; }
+  #scene { position: fixed; inset: 0; width: 100%; height: 100dvh; display: block; cursor: pointer; touch-action: manipulation; }
+  .hint {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)) + 14px);
+    color: rgba(255, 214, 232, .42); font-size: 12px; letter-spacing: .35em; text-indent: .35em;
+    pointer-events: none; user-select: none; white-space: nowrap;
+    transition: opacity 1.2s ease; text-shadow: 0 1px 8px rgba(0,0,0,.9);
+  }
+  .hint.gone { opacity: 0; }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="夜空烟花：火箭升空后炸开成粉色粒子字「扎啤」，海面上有倒影。点一下屏幕再放一发。"></canvas>
+<div class="hint" id="hint">点一下，再放一发</div>
+
+<script>
+(function () {
+  "use strict";
+  var canvas = document.getElementById("scene");
+  var ctx = canvas.getContext("2d");
+  var hint = document.getElementById("hint");
+
+  var W = 0, H = 0, DPR = 1;
+  var horizonY = 0, burstY = 0, centerX = 0;
+  var stars = [], cityLights = [], ripples = [], textParticles = [];
+  var trail = [];
+  var textW = 0, textH = 0;
+
+  /* ---------- timeline (seconds) ---------- */
+  var RISE = 3.8;          // rocket climb, decelerating
+  var PAUSE = 0.45;        // hang at the top
+  var BURST_AT = RISE + PAUSE;
+  var TEXT_LIFE = 5.2;     // expand, disperse, fall, fade
+  var REST = 0.9;          // dark beat before the next launch
+  var LOOP = BURST_AT + TEXT_LIFE + REST;
+
+  var startTime = performance.now();
+  var lastTrailEmit = 0;
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+  function easeOutQuart(t) { return 1 - Math.pow(1 - t, 4); }
+
+  /* ---------- sample 「扎啤」 into particles ---------- */
+  function buildTextParticles() {
+    textParticles = [];
+    // Final on-screen text box: ~58% of width (capped on desktop)
+    textW = Math.min(W * 0.58, 680);
+    textH = textW * 0.52;
+
+    var ow = 720, oh = 375;
+    var off = document.createElement("canvas");
+    off.width = ow; off.height = oh;
+    var octx = off.getContext("2d");
+    octx.clearRect(0, 0, ow, oh);
+    octx.fillStyle = "#fff";
+    octx.textAlign = "center";
+    octx.textBaseline = "middle";
+    var fontSize = 300;
+    octx.font = "900 " + fontSize + "px 'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans SC',sans-serif";
+    var measured = octx.measureText("扎啤").width;
+    if (measured > 0) {
+      fontSize = Math.floor(fontSize * (ow * 0.94) / measured);
+      octx.font = "900 " + fontSize + "px 'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans SC',sans-serif";
+    }
+    octx.fillText("扎啤", ow / 2, oh / 2 + fontSize * 0.03);
+
+    var data;
+    try { data = octx.getImageData(0, 0, ow, oh).data; }
+    catch (e) { return; }
+
+    // Step tuned so we land around 1000–1500 particles
+    var step = W < 520 ? 8 : 7;
+    var pts = [];
+    for (var y = 0; y < oh; y += step) {
+      for (var x = 0; x < ow; x += step) {
+        var a = data[(y * ow + x) * 4 + 3];
+        if (a > 140) pts.push([x / ow - 0.5, y / oh - 0.5]);
+      }
+    }
+    // Shuffle so any thinning stays even across both characters
+    for (var i = pts.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = pts[i]; pts[i] = pts[j]; pts[j] = tmp;
+    }
+    if (pts.length > 1500) pts.length = 1500;
+
+    var pinks = ["#ff4fa3", "#ff5fae", "#ff77c8", "#ff6bb5", "#f7439b", "#ff85c2"];
+    for (var k = 0; k < pts.length; k++) {
+      var nx = pts[k][0], ny = pts[k][1];
+      var ang = Math.atan2(ny, nx === 0 ? 0.001 : nx);
+      textParticles.push({
+        nx: nx, ny: ny,
+        jx: rand(-1.6, 1.6), jy: rand(-1.6, 1.6),       // birth jitter
+        dx: Math.cos(ang) * rand(2, 16) + rand(-7, 7),  // dispersion drift
+        dy: Math.sin(ang) * rand(2, 12) + rand(-6, 6),
+        fall: rand(0.55, 1.35),                          // gravity factor
+        size: rand(0.7, 1.7),
+        color: pinks[Math.floor(Math.random() * pinks.length)],
+        twPhase: rand(0, Math.PI * 2),
+        twSpeed: rand(2.2, 5.5),
+        delay: Math.hypot(nx, ny) * rand(0.05, 0.35)    // bloom outward
+      });
+    }
+  }
+
+  function buildScenery() {
+    stars = [];
+    var n = Math.round(clamp(W * H / 9000, 70, 190));
+    for (var i = 0; i < n; i++) {
+      stars.push({
+        x: Math.random() * W,
+        y: Math.random() * horizonY * 0.92,
+        r: rand(0.4, 1.3),
+        a: rand(0.12, 0.6),
+        ph: rand(0, Math.PI * 2),
+        sp: rand(0.4, 1.4)
+      });
+    }
+    cityLights = [];
+    var m = Math.round(clamp(W / 16, 26, 70));
+    for (var c = 0; c < m; c++) {
+      var fx = Math.random();
+      cityLights.push({
+        fx: fx,
+        dy: rand(2, 13),
+        r: rand(0.7, 1.8),
+        warm: Math.random() < 0.75,
+        ph: rand(0, Math.PI * 2)
+      });
+    }
+    ripples = [];
+    var seaH = H - horizonY;
+    var rn = Math.round(clamp(W / 7, 55, 150));
+    for (var r = 0; r < rn; r++) {
+      ripples.push({
+        x: Math.random() * W,
+        fy: Math.pow(Math.random(), 1.4),       // denser near horizon
+        len: rand(8, 42),
+        ph: rand(0, Math.PI * 2),
+        sp: rand(0.5, 1.6),
+        a: rand(0.05, 0.22),
+        seaH: seaH
+      });
+    }
+  }
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    centerX = W / 2;
+    horizonY = H * 0.80;
+    burstY = H * 0.30;
+    buildScenery();
+    buildTextParticles();
+  }
+
+  /* ---------- scenery painting ---------- */
+  function hillTopY(fx) {
+    // Low coastal ridge: higher at the edges, dipping near the launch point
+    var edge = Math.pow(Math.abs(fx - 0.5) * 2, 1.6);
+    return horizonY - 6 - edge * H * 0.045
+      - Math.sin(fx * 9.1) * 3.2 - Math.sin(fx * 23.7 + 1.3) * 1.8;
+  }
+
+  function drawSky(now) {
+    var g = ctx.createLinearGradient(0, 0, 0, horizonY);
+    g.addColorStop(0, "#02020a");
+    g.addColorStop(0.45, "#070714");
+    g.addColorStop(0.78, "#120e22");
+    g.addColorStop(1, "#1d1426");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, horizonY + 1);
+
+    // faint violet bloom low over the horizon
+    var rg = ctx.createRadialGradient(centerX, horizonY, 0, centerX, horizonY, W * 0.75);
+    rg.addColorStop(0, "rgba(88,52,96,0.20)");
+    rg.addColorStop(1, "rgba(88,52,96,0)");
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, W, horizonY + 1);
+
+    for (var i = 0; i < stars.length; i++) {
+      var s = stars[i];
+      var tw = 0.65 + 0.35 * Math.sin(now * s.sp + s.ph);
+      ctx.globalAlpha = s.a * tw;
+      ctx.fillStyle = "#cfd8ff";
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawSea(now, pinkGlow) {
+    var g = ctx.createLinearGradient(0, horizonY, 0, H);
+    g.addColorStop(0, "#0a0812");
+    g.addColorStop(0.25, "#05050b");
+    g.addColorStop(1, "#010102");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, horizonY, W, H - horizonY);
+
+    // ambient pink wash on the water while the text burns
+    if (pinkGlow > 0.01) {
+      var rg = ctx.createRadialGradient(centerX, horizonY + (H - horizonY) * 0.35, 0,
+                                        centerX, horizonY + (H - horizonY) * 0.35, textW * 0.75);
+      rg.addColorStop(0, "rgba(255,79,163," + (0.13 * pinkGlow).toFixed(3) + ")");
+      rg.addColorStop(1, "rgba(255,79,163,0)");
+      ctx.fillStyle = rg;
+      ctx.fillRect(0, horizonY, W, H - horizonY);
+    }
+
+    // fine horizontal ripple highlights
+    ctx.lineCap = "round";
+    for (var i = 0; i < ripples.length; i++) {
+      var r = ripples[i];
+      var y = horizonY + 4 + r.fy * (H - horizonY - 10);
+      var drift = Math.sin(now * r.sp + r.ph) * 7;
+      var fade = 0.55 + 0.45 * Math.sin(now * r.sp * 1.7 + r.ph * 2.1);
+      // ripples near the centre catch the pink light
+      var nearCentre = clamp(1 - Math.abs(r.x - centerX) / (textW * 0.62), 0, 1);
+      ctx.strokeStyle = pinkGlow > 0.02 && nearCentre > 0.25
+        ? "rgba(255,140,195," + (r.a * fade * (0.35 + pinkGlow * nearCentre)).toFixed(3) + ")"
+        : "rgba(150,165,205," + (r.a * fade).toFixed(3) + ")";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(r.x + drift - r.len / 2, y);
+      ctx.lineTo(r.x + drift + r.len / 2, y);
+      ctx.stroke();
+    }
+  }
+
+  function drawHill(now) {
+    ctx.beginPath();
+    ctx.moveTo(-4, horizonY + 2);
+    for (var x = 0; x <= W; x += 8) ctx.lineTo(x, hillTopY(x / W));
+    ctx.lineTo(W + 4, horizonY + 2);
+    ctx.closePath();
+    var g = ctx.createLinearGradient(0, horizonY - H * 0.06, 0, horizonY + 2);
+    g.addColorStop(0, "#2b1712");
+    g.addColorStop(0.6, "#1c0f0d");
+    g.addColorStop(1, "#0d0708");
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    // tiny warm city lights scattered along the coast
+    for (var i = 0; i < cityLights.length; i++) {
+      var c = cityLights[i];
+      var x = c.fx * W;
+      var y = hillTopY(c.fx) + c.dy;
+      if (y > horizonY - 1) y = horizonY - rand(1, 3);
+      var tw = 0.7 + 0.3 * Math.sin(now * 1.3 + c.ph);
+      ctx.globalAlpha = 0.55 * tw;
+      ctx.fillStyle = c.warm ? "#ffb35c" : "#ffe9c4";
+      ctx.beginPath();
+      ctx.arc(x, y, c.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 0.08 * tw;
+      ctx.beginPath();
+      ctx.arc(x, y, c.r * 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawWatchers(pinkGlow) {
+    // Foreground shore + two seated silhouettes, backs to us
+    var baseY = H + 2;
+    var shoreY = H * 0.965;
+    ctx.beginPath();
+    ctx.moveTo(-4, baseY);
+    ctx.lineTo(-4, shoreY + 6);
+    ctx.quadraticCurveTo(W * 0.3, shoreY - 4, centerX, shoreY);
+    ctx.quadraticCurveTo(W * 0.72, shoreY - 3, W + 4, shoreY + 7);
+    ctx.lineTo(W + 4, baseY);
+    ctx.closePath();
+    ctx.fillStyle = "#020203";
+    ctx.fill();
+
+    var s = clamp(Math.min(W, H) / 430, 0.72, 1.25); // figure scale
+    var seatY = shoreY + 8 * s;
+
+    function person(cx, hScale, lean, hair) {
+      var headR = 11 * s * hScale;
+      var headY = seatY - 62 * s * hScale;
+      ctx.fillStyle = "#030304";
+      // torso / back
+      ctx.beginPath();
+      ctx.moveTo(cx - 20 * s * hScale, seatY + 4);
+      ctx.quadraticCurveTo(cx - 21 * s * hScale, headY + 16 * s, cx - 9 * s + lean, headY + 9 * s);
+      ctx.quadraticCurveTo(cx + lean, headY + 4 * s, cx + 10 * s + lean, headY + 9 * s);
+      ctx.quadraticCurveTo(cx + 21 * s * hScale, headY + 18 * s, cx + 20 * s * hScale, seatY + 4);
+      ctx.closePath();
+      ctx.fill();
+      // crossed legs hint
+      ctx.beginPath();
+      ctx.ellipse(cx, seatY + 3, 27 * s * hScale, 7.5 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // head
+      ctx.beginPath();
+      ctx.arc(cx + lean, headY, headR, 0, Math.PI * 2);
+      ctx.fill();
+      if (hair) { // longer hair falling past the shoulders
+        ctx.beginPath();
+        ctx.moveTo(cx + lean - headR, headY - 2);
+        ctx.quadraticCurveTo(cx + lean - headR - 3 * s, headY + 30 * s, cx + lean - 8 * s, headY + 36 * s);
+        ctx.lineTo(cx + lean + 9 * s, headY + 36 * s);
+        ctx.quadraticCurveTo(cx + lean + headR + 3 * s, headY + 30 * s, cx + lean + headR, headY - 2);
+        ctx.quadraticCurveTo(cx + lean, headY - headR - 4 * s, cx + lean - headR, headY - 2);
+        ctx.fill();
+      }
+      // faintest pink rim from the firework
+      if (pinkGlow > 0.03) {
+        ctx.strokeStyle = "rgba(255,119,200," + (0.20 * pinkGlow).toFixed(3) + ")";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(cx + lean, headY, headR, Math.PI * 1.08, Math.PI * 1.92);
+        ctx.stroke();
+      }
+    }
+
+    person(centerX - 34 * s, 1.0, 2.5 * s, false);
+    person(centerX + 33 * s, 0.92, -2.5 * s, true);
+  }
+
+  /* ---------- rocket + trail ---------- */
+  function rocketPos(t) {
+    var p = clamp(t / RISE, 0, 1);
+    var y = horizonY - (horizonY - burstY) * easeOutQuart(p);
+    var x = centerX + Math.sin(p * 5.2) * 1.6 * (1 - p);
+    return { x: x, y: y, p: p };
+  }
+
+  function drawRocket(t, now, showHead) {
+    var pos = rocketPos(Math.min(t, RISE));
+    var hanging = t > RISE;
+    var flicker = 0.82 + 0.18 * Math.sin(now * 34) * Math.sin(now * 13.7);
+
+    // emit dotted sparkling trail while climbing
+    if (!hanging && now - lastTrailEmit > 0.028) {
+      lastTrailEmit = now;
+      trail.push({
+        x: pos.x + rand(-1.4, 1.4), y: pos.y + rand(2, 7),
+        vx: rand(-4, 4), vy: rand(9, 26),
+        born: now, life: rand(0.7, 1.5),
+        size: rand(0.8, 2.1),
+        gold: Math.random() < 0.72
+      });
+      if (trail.length > 260) trail.splice(0, trail.length - 260);
+    }
+
+    // trail dots
+    ctx.globalCompositeOperation = "lighter";
+    for (var i = trail.length - 1; i >= 0; i--) {
+      var d = trail[i];
+      var age = now - d.born;
+      if (age > d.life) { trail.splice(i, 1); continue; }
+      var a = (1 - age / d.life);
+      var tw = 0.55 + 0.45 * Math.sin(now * 22 + i * 1.7);
+      ctx.globalAlpha = a * tw * 0.95;
+      ctx.fillStyle = d.gold ? "#ffb347" : "#ffe3a3";
+      ctx.beginPath();
+      ctx.arc(d.x + d.vx * age, d.y + d.vy * age, d.size * (1 - age / d.life * 0.5), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    if (showHead === false) { ctx.globalCompositeOperation = "source-over"; return; }
+
+    // glowing head
+    var headR = hanging ? 4.6 + Math.sin(now * 9) * 0.7 : 3.6;
+    var hg = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, headR * 6.5);
+    hg.addColorStop(0, "rgba(255,246,214," + (0.95 * flicker).toFixed(3) + ")");
+    hg.addColorStop(0.25, "rgba(255,178,71," + (0.75 * flicker).toFixed(3) + ")");
+    hg.addColorStop(0.6, "rgba(255,120,40," + (0.22 * flicker).toFixed(3) + ")");
+    hg.addColorStop(1, "rgba(255,110,30,0)");
+    ctx.fillStyle = hg;
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, headR * 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#fff7dd";
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, headR * 0.55, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalCompositeOperation = "source-over";
+
+    // small golden reflection under the rocket
+    if (pos.y < horizonY - 6) {
+      ctx.globalAlpha = 0.16 * flicker;
+      ctx.fillStyle = "#ffab4a";
+      for (var k = 0; k < 5; k++) {
+        var ry = horizonY + 6 + k * ((H - horizonY) / 6.5);
+        var rw = 7 + k * 6 + Math.sin(now * 7 + k * 2.2) * 3;
+        ctx.fillRect(pos.x - rw / 2 + Math.sin(now * 5 + k * 1.9) * 3, ry, rw, 1.4);
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  /* ---------- particle text + reflection ---------- */
+  function drawText(bt, now) {
+    // bt: seconds since burst
+    var centerY = H * 0.38;
+    // compact (~38% width) blooming out to full (~58% width)
+    var expand = easeOutCubic(clamp(bt / 1.25, 0, 1));
+    var scale = 0.655 + 0.345 * expand;
+    // overall brightness envelope: flash in, hold, fade out
+    var fadeIn = clamp(bt / 0.14, 0, 1);
+    var fadeOut = 1 - clamp((bt - (TEXT_LIFE - 1.9)) / 1.9, 0, 1);
+    var envelope = fadeIn * Math.pow(fadeOut, 1.25);
+    if (envelope <= 0.003) return 0;
+
+    // soft halo behind the whole word
+    ctx.globalCompositeOperation = "lighter";
+    var halo = ctx.createRadialGradient(centerX, centerY, 0, centerX, centerY, textW * 0.72);
+    halo.addColorStop(0, "rgba(255,79,163," + (0.13 * envelope).toFixed(3) + ")");
+    halo.addColorStop(0.6, "rgba(255,79,163," + (0.05 * envelope).toFixed(3) + ")");
+    halo.addColorStop(1, "rgba(255,79,163,0)");
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, textW * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+
+    var disperse = Math.pow(clamp(bt / TEXT_LIFE, 0, 1), 1.6);
+    var gravity = 26 * Math.pow(clamp((bt - 0.7) / (TEXT_LIFE - 0.7), 0, 1), 2) * (H / 760);
+
+    var seaTop = horizonY + 8;
+    var seaSpan = (H - horizonY) * 0.72;
+
+    for (var i = 0; i < textParticles.length; i++) {
+      var p = textParticles[i];
+      var local = bt - p.delay;
+      if (local < 0) continue;
+      var born = clamp(local / 0.22, 0, 1);
+
+      var x = centerX + p.nx * textW * scale + p.jx * (1 - expand)
+            + p.dx * disperse * 2.6;
+      var y = centerY + p.ny * textH * scale + p.jy * (1 - expand)
+            + p.dy * disperse * 2.2 + gravity * p.fall;
+
+      var tw = 0.68 + 0.32 * Math.sin(now * p.twSpeed + p.twPhase);
+      var a = envelope * born * tw;
+      if (a <= 0.01) continue;
+
+      // glow puff + bright core
+      ctx.globalAlpha = a * 0.16;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(x, y, p.size * 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = Math.min(0.92, a);
+      ctx.beginPath();
+      ctx.arc(x, y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+
+      // rippled reflection column on the water
+      var depth = clamp((p.ny + 0.5), 0, 1);           // 0 top of glyph, 1 bottom
+      var ry = seaTop + depth * seaSpan + gravity * p.fall * 0.25
+             + Math.sin(now * 2.6 + x * 0.045 + depth * 9) * 1.6;
+      if (ry < H - 4) {
+        var sway = Math.sin(now * 3.1 + ry * 0.11 + p.twPhase) * (3 + depth * 7);
+        var streak = 5 + depth * 11 + p.size * 2;
+        ctx.globalAlpha = a * 0.27 * (1 - depth * 0.45);
+        ctx.fillRect(x + sway - streak / 2, ry, streak, 1.5);
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    return envelope;
+  }
+
+  /* ---------- main loop ---------- */
+  function frame() {
+    var now = performance.now() / 1000;
+    var t = ((performance.now() - startTime) / 1000) % LOOP;
+
+    var pinkGlow = 0;
+    if (t >= BURST_AT && t < BURST_AT + TEXT_LIFE) {
+      var bt = t - BURST_AT;
+      pinkGlow = clamp(bt / 0.2, 0, 1) *
+                 (1 - clamp((bt - (TEXT_LIFE - 1.9)) / 1.9, 0, 1));
+    }
+
+    drawSky(now);
+    drawSea(now, pinkGlow);
+    drawHill(now);
+
+    if (t < BURST_AT) {
+      drawRocket(t, now);
+    } else if (t < BURST_AT + TEXT_LIFE) {
+      // leftover trail embers keep falling through the burst
+      if (trail.length) drawRocket(BURST_AT, now, false);
+      drawText(t - BURST_AT, now);
+    } else {
+      trail.length = 0;
+    }
+
+    drawWatchers(pinkGlow);
+    requestAnimationFrame(frame);
+  }
+
+  function relaunch() {
+    startTime = performance.now();
+    trail.length = 0;
+    lastTrailEmit = 0;
+    hint.classList.add("gone");
+  }
+
+  canvas.addEventListener("pointerdown", relaunch);
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", function () { setTimeout(resize, 120); });
+
+  resize();
+  requestAnimationFrame(frame);
+  setTimeout(function () { hint.classList.add("gone"); }, 6500);
+})();
+</script>
+</body>
+</html>
